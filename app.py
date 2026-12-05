@@ -1,6 +1,7 @@
 import re
 
 import joblib
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -41,26 +42,41 @@ def explain(row, n=5):
     return out or ["No single template count stands out."]
 
 
-st.title("🔍 Log Anomaly Detection Dashboard")
-st.caption("Finds abnormal HDFS blocks in server logs, ranks them and shows possible clues.")
+st.markdown("""
+<style>
+.stApp {background: #0b1120; color: #e2e8f0;}
+[data-testid="stSidebar"] {background: #111a2e;}
+[data-testid="stHeader"] {background: transparent;}
+.stApp h1, .stApp h2, .stApp h3, .stApp p, .stApp label,
+[data-testid="stMetricValue"] {color: #e2e8f0;}
+.hero {padding: 28px 32px; border-radius: 18px; margin-bottom: 18px;
+       background: linear-gradient(120deg, #4f46e5, #0891b2);}
+.hero h1 {margin: 0; padding: 0; color: white;}
+[data-testid="stMetric"] {background: #17223b; border: 1px solid #2b3a5c;
+       border-radius: 14px; padding: 16px;}
+.stButton button, .stDownloadButton button {background: #4f46e5; color: white; border: 0;}
+.stButton button p, .stDownloadButton button p {color: white;}
+[data-testid="stFileUploaderDropzone"] {background: #17223b;}
+</style>
+<div class="hero"><h1>🛰️ LogSentinel</h1>
+<p>Spot abnormal HDFS blocks, rank them by severity and see the clues.</p></div>
+""", unsafe_allow_html=True)
 
-for col, (head, body) in zip(st.columns(4), [
-        ("1. Parse", "Drain3 turns raw lines into templates"),
-        ("2. Count", "Templates are counted for each block"),
-        ("3. Detect", "Random Forest scores each block"),
-        ("4. Explain", "Unusual counts are shown as clues")]):
-    with col.container(border=True):
-        st.markdown(f"**{head}**")
-        st.write(body)
-tab_detect, tab_compare = st.tabs(["Detect", "Model comparison"])
+with st.sidebar:
+    st.header("⚙️ Controls")
+    upload = st.file_uploader("Upload an HDFS log file", type=["log", "txt"])
+    if st.button("▶ Try with sample log"):
+        st.session_state["sample"] = True
+    threshold = st.slider("Alert threshold (lower = more alerts)", 0.05, 0.95, 0.50, 0.05)
+    st.divider()
+    st.markdown("**How it works**")
+    st.markdown("1. Parse lines with Drain3\n2. Count patterns per block\n"
+                "3. Score with Random Forest\n4. Show unusual counts")
+
+tab_detect, tab_insight, tab_compare = st.tabs(
+    ["🚨 Detect", "📊 Insights", "🏆 Model comparison"])
 
 with tab_detect:
-    upload = st.file_uploader("Upload an HDFS log file", type=["log", "txt"])
-    threshold = st.slider("Alert threshold (lower = more alerts)", 0.05, 0.95, 0.50, 0.05)
-
-    if st.button("▶ Try with sample log", type="primary"):
-        st.session_state["sample"] = True
-
     text = None
     if upload:
         text = upload.getvalue().decode("utf-8", errors="ignore")
@@ -71,6 +87,9 @@ with tab_detect:
             st.info("Showing the demo sample, which deliberately contains many anomalies.")
         except FileNotFoundError:
             st.error("sample.log is missing from the repository.")
+
+    if text is None:
+        st.info("👈 Upload a log file or click **Try with sample log** in the sidebar.")
 
     if text is not None:
         logs = parse(text)
@@ -105,9 +124,14 @@ with tab_detect:
                 left, right = st.columns(2)
                 with left:
                     st.markdown("**Flagged vs not flagged**")
-                    st.bar_chart(pd.DataFrame(
-                        {"Blocks": [len(flagged), len(X) - len(flagged)]},
-                        index=["Flagged", "Not flagged"]))
+                    pie = pd.DataFrame({"Status": ["Flagged", "Not flagged"],
+                                        "Blocks": [len(flagged), len(X) - len(flagged)]})
+                    st.altair_chart(alt.Chart(pie).mark_arc(innerRadius=70).encode(
+                        theta="Blocks:Q",
+                        color=alt.Color("Status:N", scale=alt.Scale(
+                            domain=["Flagged", "Not flagged"],
+                            range=["#f43f5e", "#22c55e"])),
+                        tooltip=["Status", "Blocks"]), use_container_width=True)
                 with right:
                     st.markdown("**Most common messages in flagged blocks**")
                     common = logs[logs["BlockId"].isin(flagged.index)
@@ -135,6 +159,56 @@ with tab_detect:
                 st.download_button("Download incident report", "\n".join(report),
                                    "incident_report.txt")
 
+with tab_insight:
+    if text is None or logs.empty:
+        st.info("Load a log file to see insights.")
+    else:
+        level = pd.cut(scores, [-0.01, 0.3, 0.7, 1.0], labels=["Low", "Medium", "High"])
+        health = 100 * (1 - len(flagged) / len(X))
+        a, b, c, d = st.columns(4)
+        a.metric("Blocks not flagged", f"{health:.0f}%")
+        b.metric("High risk", int((level == "High").sum()))
+        c.metric("Medium risk", int((level == "Medium").sum()))
+        d.metric("Low risk", int((level == "Low").sum()))
+        st.progress(health / 100)
+
+        parts = logs["Line"].str.split(n=5, expand=True).reindex(columns=range(6))
+        info = pd.DataFrame({
+            "Level": parts[3], "Component": parts[4].str.rstrip(":"),
+            "Status": logs["BlockId"].isin(flagged.index).map(
+                {True: "Flagged", False: "Not flagged"})})
+        colors = alt.Scale(domain=["Flagged", "Not flagged"], range=["#f43f5e", "#22c55e"])
+
+        left, right = st.columns(2)
+        with left:
+            st.subheader("Severity distribution")
+            st.altair_chart(alt.Chart(pd.DataFrame({"Severity": scores.values})).mark_bar(
+                color="#6366f1").encode(
+                x=alt.X("Severity:Q", bin=alt.Bin(extent=[0, 1], step=0.1)),
+                y=alt.Y("count()", title="Blocks")), use_container_width=True)
+        with right:
+            st.subheader("Log levels")
+            st.altair_chart(alt.Chart(info).mark_bar().encode(
+                x=alt.X("Level:N"), y=alt.Y("count()", title="Lines"),
+                color=alt.Color("Status:N", scale=colors)), use_container_width=True)
+
+        st.subheader("Which components are involved?")
+        st.altair_chart(alt.Chart(info).mark_bar().encode(
+            y=alt.Y("Component:N", sort="-x", title=None,
+                    axis=alt.Axis(labelLimit=300)),
+            x=alt.X("count()", title="Lines"),
+            color=alt.Color("Status:N", scale=colors)), use_container_width=True)
+
+        st.subheader("Look up any block")
+        wanted = st.selectbox("Type or pick a block ID", X.index)
+        st.metric("Severity", f"{scores[wanted]:.2f}", help="Random Forest anomaly score")
+        st.code("\n".join(logs[logs["BlockId"] == wanted]["Line"]))
+
+        result = pd.DataFrame({"BlockId": X.index, "Severity": scores.values,
+                               "Risk": level.astype(str).values})
+        st.download_button("Download all results (CSV)", result.to_csv(index=False),
+                           "block_scores.csv", "text/csv")
+
 with tab_compare:
     try:
         results = pd.read_csv("results.csv")
@@ -157,3 +231,4 @@ with tab_compare:
         st.table(pd.DataFrame([[tn, fp], [fn, tp]],
                               index=["Actual normal", "Actual anomaly"],
                               columns=["Predicted normal", "Predicted anomaly"]))
+        
