@@ -41,15 +41,39 @@ def explain(row, n=5):
     return out or ["No single template count stands out."]
 
 
-st.title("Application Log Anomaly Detection (HDFS)")
+st.title("🔍 Log Anomaly Detection Dashboard")
+st.caption("Finds abnormal HDFS blocks in server logs, ranks them and shows possible clues.")
+
+for col, (head, body) in zip(st.columns(4), [
+        ("1. Parse", "Drain3 turns raw lines into templates"),
+        ("2. Count", "Templates are counted for each block"),
+        ("3. Detect", "Random Forest scores each block"),
+        ("4. Explain", "Unusual counts are shown as clues")]):
+    with col.container(border=True):
+        st.markdown(f"**{head}**")
+        st.write(body)
 tab_detect, tab_compare = st.tabs(["Detect", "Model comparison"])
 
 with tab_detect:
     upload = st.file_uploader("Upload an HDFS log file", type=["log", "txt"])
     threshold = st.slider("Alert threshold (lower = more alerts)", 0.05, 0.95, 0.50, 0.05)
 
+    if st.button("▶ Try with sample log", type="primary"):
+        st.session_state["sample"] = True
+
+    text = None
     if upload:
-        logs = parse(upload.getvalue().decode("utf-8", errors="ignore"))
+        text = upload.getvalue().decode("utf-8", errors="ignore")
+    elif st.session_state.get("sample"):
+        try:
+            with open("sample.log", encoding="utf-8") as f:
+                text = f.read()
+            st.info("Showing the demo sample, which deliberately contains many anomalies.")
+        except FileNotFoundError:
+            st.error("sample.log is missing from the repository.")
+
+    if text is not None:
+        logs = parse(text)
         if logs.empty:
             st.error("No HDFS block IDs found in this file.")
         else:
@@ -73,7 +97,24 @@ with tab_detect:
             else:
                 st.subheader("Flagged blocks, most severe first")
                 table = flagged.rename("Severity").reset_index()
-                st.dataframe(table)
+                st.dataframe(
+                    table, hide_index=True,
+                    column_config={"Severity": st.column_config.ProgressColumn(
+                        "Severity", min_value=0.0, max_value=1.0, format="%.2f")})
+
+                left, right = st.columns(2)
+                with left:
+                    st.markdown("**Flagged vs not flagged**")
+                    st.bar_chart(pd.DataFrame(
+                        {"Blocks": [len(flagged), len(X) - len(flagged)]},
+                        index=["Flagged", "Not flagged"]))
+                with right:
+                    st.markdown("**Most common messages in flagged blocks**")
+                    common = logs[logs["BlockId"].isin(flagged.index)
+                                  & (logs["EventId"] != "new")]["EventId"].value_counts().head(8)
+                    st.dataframe(pd.DataFrame({
+                        "Message pattern": [m["templates"][int(e)] for e in common.index],
+                        "Lines": common.values}), hide_index=True)
 
                 block = st.selectbox("Inspect a block", flagged.index)
                 st.markdown("**Possible clues**")
