@@ -1,0 +1,4 @@
+Model,Precision,Recall,F1
+Isolation Forest,0.848,0.665,0.745
+Logistic Regression,0.977,0.983,0.98
+Random Forest,1.0,0.977,0.989
